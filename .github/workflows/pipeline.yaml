@@ -1,0 +1,55 @@
+name: CI-CD Pipeline
+
+on:
+  push:
+    branches: ["dev", "main"]
+
+jobs:
+  build-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v3
+
+    - name: Login to ACR
+      run: az acr login --name ${{ secrets.ACR_NAME }}
+
+    - name: Build Images
+      run: |
+        docker build -t ${{ secrets.ACR }}/frontend:${{ github.sha }} ./frontend
+        docker build -t ${{ secrets.ACR }}/backend:${{ github.sha }} ./backend
+
+    - name: Push Images
+      run: |
+        docker push ${{ secrets.ACR }}/frontend:${{ github.sha }}
+        docker push ${{ secrets.ACR }}/backend:${{ github.sha }}
+
+    - name: Trivy Scan
+      uses: aquasecurity/trivy-action@master
+      with:
+        image-ref: ${{ secrets.ACR }}/frontend:${{ github.sha }}
+
+    - name: Set AKS Context
+      run: az aks get-credentials --resource-group ${{ secrets.RG }} --name ${{ secrets.AKS }}
+
+    - name: Deploy Green Version
+      run: |
+        kubectl set image deployment/frontend-green frontend=${{ secrets.ACR }}/frontend:${{ github.sha }}
+        kubectl set image deployment/backend-green backend=${{ secrets.ACR }}/backend:${{ github.sha }}
+
+    - name: Wait for rollout
+      run: |
+        kubectl rollout status deployment/frontend-green
+        kubectl rollout status deployment/backend-green
+
+    - name: Switch Traffic to Green
+      run: |
+        kubectl patch service frontend-service -p '{"spec":{"selector":{"app":"frontend","version":"green"}}}'
+        kubectl patch service backend-service -p '{"spec":{"selector":{"app":"backend","version":"green"}}}'
+
+    - name: Rollback if Failed
+      if: failure()
+      run: |
+        kubectl patch service frontend-service -p '{"spec":{"selector":{"app":"frontend","version":"blue"}}}'
+        kubectl patch service backend-service -p '{"spec":{"selector":{"app":"backend","version":"blue"}}}'
